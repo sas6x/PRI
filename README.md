@@ -7,8 +7,8 @@ Byte level Tokenizer.
 
 ID,Token,Purpose
 
-256,PAD,Fill shorter sequences when building a batch
-257,BOS,Start a conversation
-258,USER,introduce a user message
-259,ASSISTANT,introduce an assistant reply
-260,EOS,End of a cpmpleted message
+256,PAD,Fill shorter sequences when building a batch  
+257,BOS,Start a conversation  
+258,USER,introduce a user message  
+259,ASSISTANT,introduce an assistant reply  
+260,EOS,End of a cpmpleted message  
