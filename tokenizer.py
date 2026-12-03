@@ -1,4 +1,7 @@
 """A small byte-level BPE tokenizer for learning. Run with Python 3.9+."""
+import argparse
+from itertools import groupby
+import unicodedata
 import json
 import re
 from collections import Counter
@@ -11,6 +14,33 @@ FIRST_MERGE = 261
 ROLE_IDS = {"user": USER, "assistant": ASSISTANT}
 # Keep all whitespace. A merge can never cross a whitespace boundary.
 CHUNKS = re.compile(r"\s+|\S+")
+
+
+def character_group(char):
+    category = unicodedata.category(char)
+    if category[0] in ("L", "M") or char in ("\u200c", "\u200d"):
+        return "word"
+    if category == "Nd":
+        return "digits"
+    if char.isspace():
+        return "whitespace"
+    return "symbols"
+
+
+def split_chunks(text, mode):
+    """Return exact slices of the input. Digits use groups of up to three."""
+    if mode == "whitespace":
+        yield from CHUNKS.findall(text)
+        return
+    if mode != "unicode":
+        raise ValueError("mode must be 'unicode' or 'whitespace'")
+    for group, chars in groupby(text, character_group):
+        chunk = "".join(chars)
+        if group == "digits":
+            for i in range(0, len(chunk), 3):
+                yield chunk[i:i + 3]
+        else:
+            yield chunk
 
 
 def merge_pair(ids, pair, new_id):
@@ -28,7 +58,10 @@ def merge_pair(ids, pair, new_id):
 
 
 class ChatTokenizer:
-    def __init__(self, merges=()):
+    def __init__(self, merges=(), *, mode="whitespace"):
+        if mode not in ("whitespace", "unicode"):
+            raise ValueError("Unknown pre-tokenization mode")
+        self.mode = mode
         self.merge_ids = {}
         self.pieces = {i: bytes([i]) for i in range(256)}
         for pair in merges:
@@ -48,13 +81,15 @@ class ChatTokenizer:
         return new_id
 
     @classmethod
-    def train(cls, texts, max_merges=100):
+    def train(cls, texts, max_merges=100, *, mode="whitespace", min_frequency=2):
         """Learn on training text only. Ties go to the smallest ID pair."""
         if max_merges < 0:
             raise ValueError("max_merges must be nonnegative")
-        tokenizer = cls()
+        if min_frequency < 1:
+            raise ValueError("min_frequency must be positive")
+        tokenizer = cls(mode=mode)
         chunks = Counter(tuple(s.encode("utf-8")) for text in texts
-                         for s in CHUNKS.findall(text))
+                         for s in split_chunks(text, mode))
         for _ in range(max_merges):
             counts = Counter()
             for ids, frequency in chunks.items():
@@ -63,7 +98,7 @@ class ChatTokenizer:
             if not counts:
                 break
             best = min(counts, key=lambda pair: (-counts[pair], pair))
-            if counts[best] < 2:
+            if counts[best] < min_frequency:
                 break
             new_id = tokenizer._add_merge(best)
             updated = Counter()
@@ -75,7 +110,7 @@ class ChatTokenizer:
     def encode(self, text):
         """Encode message content without adding control tokens."""
         result = []
-        for chunk in CHUNKS.findall(text):
+        for chunk in split_chunks(text, self.mode):
             ids = list(chunk.encode("utf-8"))
             while len(ids) > 1:
                 pairs = zip(ids, ids[1:])
@@ -108,34 +143,74 @@ class ChatTokenizer:
         return ids
 
     def save(self, path):
-        Path(path).write_text(json.dumps({"version": 1, "merges": list(self.merge_ids)}),
+        Path(path).write_text(json.dumps({"version": 2, "mode": self.mode, "merges": list(self.merge_ids)}),
                               encoding="utf-8")
 
     @classmethod
     def load(cls, path):
         saved = json.loads(Path(path).read_text(encoding="utf-8"))
-        if saved["version"] != 1:
+        if saved["version"] == 1:
+            return cls(saved["merges"], mode="whitespace")
+        if saved["version"] != 2:
             raise ValueError("Unsupported tokenizer version")
-        return cls(saved["merges"])
+        return cls(saved["merges"], mode=saved["mode"])
+
+
+def evaluate(tokenizer, texts):
+    """Aggregate content tokens only and verify exact reconstruction."""
+    byte_count = token_count = 0
+    for text in texts:
+        ids = tokenizer.encode(text)
+        if tokenizer.decode(ids) != text:
+            raise ValueError("Round trip failed")
+        byte_count += len(text.encode("utf-8"))
+        token_count += len(ids)
+    return {"tokens": token_count, "bytes": byte_count, "vocab_size": tokenizer.vocab_size,
+            "bytes_per_token": round(byte_count / token_count, 3) if token_count else None}
+
+
+def run_demo():
+    # Learn from a repeated price, then try a price absent from training.
+    train_texts = ["চা২৫০", "চা২৫০", "tea250", "tea250"]
+    seen = "চা২৫০"
+    held_out = ["tea990", "চা৯৯!"]
+    for mode in ("whitespace", "unicode"):
+        tok = ChatTokenizer.train(train_texts, mode=mode)
+        print(mode)
+        for text in [seen, *held_out]:
+            print(" ", text, list(split_chunks(text, mode)), tok.encode(text))
+        print("  Held-out:", evaluate(tok, held_out))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--train", type=Path, help="UTF-8 training file, one example per line")
+    parser.add_argument("--eval", type=Path, help="Separate UTF-8 validation file")
+    parser.add_argument("--mode", choices=["unicode", "whitespace"], default="unicode")
+    parser.add_argument("--max-merges", type=int, default=100)
+    parser.add_argument("--min-frequency", type=int, default=2)
+    parser.add_argument("--save", type=Path, help="Output tokenizer JSON")
+    args = parser.parse_args()
+
+    if args.train is None:
+        if args.eval or args.save:
+            parser.error("--eval and --save require --train")
+        run_demo()
+        return
+    
+    if args.eval and args.eval.resolve() == args.train.resolve():
+        parser.error("Use separate files for training and evaluation")
+    # Line endings are part of the input, including CRLF on Windows.
+    with args.train.open(encoding="utf-8", newline="") as training:
+        tok = ChatTokenizer.train(training, args.max_merges, mode=args.mode,
+                                  min_frequency=args.min_frequency)
+    print("Vocabulary size:", tok.vocab_size)
+    if args.eval:
+        with args.eval.open(encoding="utf-8", newline="") as validation:
+            print("Held-out:", evaluate(tok, validation))
+    if args.save:
+        tok.save(args.save)
 
 
 if __name__ == "__main__":
-    tokenizer = ChatTokenizer.train(["hi", "hi", "hi"], max_merges=1)
-    text = "hi!"
-    print("UTF-8 bytes:", list(text.encode("utf-8")))
-    print("Learned merges:", tokenizer.merge_ids)
-    print("Content IDs:", tokenizer.encode(text))
-    print("Decoded:", tokenizer.decode(tokenizer.encode(text)))
-    print("Prompt IDs:", tokenizer.format_chat([("user", text)], generation_prompt=True))
-    print("Embedding rows needed:", tokenizer.vocab_size)
-
-    training_text = ["kiran das yayy"]
-    tokenizer = ChatTokenizer.train(training_text, max_merges=30)
-
-    message = "das"
-    ids = tokenizer.encode(message)
-
-    print("Original:", repr(message))
-    print("Token IDs:", ids)
-    print("Decoded:", repr(tokenizer.decode(ids)))
-    assert tokenizer.decode(ids) == message
+    main()
