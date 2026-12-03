@@ -1,11 +1,14 @@
 """A small byte-level BPE tokenizer for learning. Run with Python 3.9+."""
 import argparse
-from itertools import groupby
-import unicodedata
 import json
+import os
 import re
-from collections import Counter
+import unicodedata
+from collections import Counter, defaultdict
+from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 # Byte values use IDs 0..255. Only the chat formatter inserts control IDs.
@@ -64,20 +67,28 @@ class ChatTokenizer:
         self.mode = mode
         self.merge_ids = {}
         self.pieces = {i: bytes([i]) for i in range(256)}
+        # Keep cached results private to this vocabulary. Tuples cannot be
+        # changed by callers that modify the list returned by encode().
+        self._cached_chunk = lru_cache(maxsize=4096)(self._encode_chunk)
         for pair in merges:
-            self._add_merge(tuple(pair))
+            self._add_merge(pair)
 
     @property
     def vocab_size(self):
         return FIRST_MERGE + len(self.merge_ids)
 
     def _add_merge(self, pair):
+        if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                or any(type(token) is not int for token in pair)):
+            raise ValueError(f"Expected two integer token IDs, got {pair!r}")
+        pair = tuple(pair)
         left, right = pair
         if pair in self.merge_ids or left not in self.pieces or right not in self.pieces:
             raise ValueError(f"Invalid merge: {pair}")
         new_id = self.vocab_size
         self.pieces[new_id] = self.pieces[left] + self.pieces[right]
         self.merge_ids[pair] = new_id
+        self._cached_chunk.cache_clear()
         return new_id
 
     @classmethod
@@ -90,36 +101,66 @@ class ChatTokenizer:
         tokenizer = cls(mode=mode)
         chunks = Counter(tuple(s.encode("utf-8")) for text in texts
                          for s in split_chunks(text, mode))
+        # Distinct source chunks stay distinct: decoding the merged IDs always
+        # recovers their original bytes, so their training weights stay fixed.
+        words = list(chunks)
+        weights = list(chunks.values())
+        counts = Counter()
+        locations = defaultdict(set)
+
+        def index_pairs(word_id, add):
+            weight = weights[word_id]
+            word = words[word_id]
+            local_counts = Counter(zip(word, word[1:]))
+            for pair, frequency in local_counts.items():
+                total = frequency * weight
+                if add:
+                    counts[pair] += total
+                    locations[pair].add(word_id)
+                else:
+                    counts[pair] -= total
+                    locations[pair].remove(word_id)
+                    if not counts[pair]:
+                        del counts[pair]
+                        del locations[pair]
+
+        for word_id in range(len(words)):
+            index_pairs(word_id, add=True)
         for _ in range(max_merges):
-            counts = Counter()
-            for ids, frequency in chunks.items():
-                for pair in zip(ids, ids[1:]):
-                    counts[pair] += frequency
             if not counts:
                 break
             best = min(counts, key=lambda pair: (-counts[pair], pair))
             if counts[best] < min_frequency:
                 break
             new_id = tokenizer._add_merge(best)
-            updated = Counter()
-            for ids, frequency in chunks.items():
-                updated[tuple(merge_pair(ids, best, new_id))] += frequency
-            chunks = updated
+            for word_id in tuple(locations[best]):
+                index_pairs(word_id, add=False)
+                words[word_id] = merge_pair(words[word_id], best, new_id)
+                index_pairs(word_id, add=True)
         return tokenizer
+
+    def _encode_chunk(self, chunk):
+        ids = list(chunk.encode("utf-8"))
+        while len(ids) > 1:
+            pairs = zip(ids, ids[1:])
+            known = (pair for pair in pairs if pair in self.merge_ids)
+            best = min(known, key=self.merge_ids.get, default=None)
+            if best is None:
+                break
+            ids = merge_pair(ids, best, self.merge_ids[best])
+        return tuple(ids)
 
     def encode(self, text):
         """Encode message content without adding control tokens."""
+        if not self.merge_ids:
+            return list(text.encode("utf-8"))
         result = []
         for chunk in split_chunks(text, self.mode):
-            ids = list(chunk.encode("utf-8"))
-            while len(ids) > 1:
-                pairs = zip(ids, ids[1:])
-                known = (p for p in pairs if p in self.merge_ids)
-                best = min(known, key=self.merge_ids.get, default=None)
-                if best is None:
-                    break
-                ids = merge_pair(ids, best, self.merge_ids[best])
-            result.extend(ids)
+            # Long one-off strings should not displace common words in the cache.
+            if len(chunk) <= 128:
+                result.extend(self._cached_chunk(chunk))
+            else:
+                result.extend(self._encode_chunk(chunk))
         return result
 
     def decode(self, ids, errors="strict"):
@@ -143,17 +184,32 @@ class ChatTokenizer:
         return ids
 
     def save(self, path):
-        Path(path).write_text(json.dumps({"version": 2, "mode": self.mode, "merges": list(self.merge_ids)}),
-                              encoding="utf-8")
+        destination = Path(path)
+        model = {"version": 2, "mode": self.mode, "merges": list(self.merge_ids)}
+        temp_path = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8",
+                                    dir=destination.parent, delete=False) as temp:
+                temp_path = Path(temp.name)
+                json.dump(model, temp)
+                temp.flush()
+                os.fsync(temp.fileno())
+            os.replace(temp_path, destination)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path):
         saved = json.loads(Path(path).read_text(encoding="utf-8"))
-        if saved["version"] == 1:
-            return cls(saved["merges"], mode="whitespace")
-        if saved["version"] != 2:
+        if not isinstance(saved, dict) or type(saved.get("version")) is not int:
+            raise ValueError("Tokenizer file must contain an integer version")
+        if saved["version"] not in (1, 2):
             raise ValueError("Unsupported tokenizer version")
-        return cls(saved["merges"], mode=saved["mode"])
+        if not isinstance(saved.get("merges"), list):
+            raise ValueError("Tokenizer file must contain an ordered list of merges")
+        mode = "whitespace" if saved["version"] == 1 else saved.get("mode")
+        return cls(saved["merges"], mode=mode)
 
 
 def evaluate(tokenizer, texts):
@@ -191,13 +247,11 @@ def main():
     parser.add_argument("--min-frequency", type=int, default=2)
     parser.add_argument("--save", type=Path, help="Output tokenizer JSON")
     args = parser.parse_args()
-
     if args.train is None:
         if args.eval or args.save:
             parser.error("--eval and --save require --train")
         run_demo()
         return
-    
     if args.eval and args.eval.resolve() == args.train.resolve():
         parser.error("Use separate files for training and evaluation")
     # Line endings are part of the input, including CRLF on Windows.
